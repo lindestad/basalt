@@ -1,8 +1,9 @@
 // Host-only validation fixtures. CUDA is linked but must never be initialized:
 // invalid restores must return before the first CUDA call or destination write.
 #include <algorithm>
-#include "basalt/core/conversation_snapshot.hpp"
-#include "basalt/kernels/kv_q4.hpp"
+#include "basalt/core/conversation_prefault.hpp"
+#include "basalt/models/qwen4exp/decode/conversation_snapshot.hpp"
+#include "basalt/models/qwen4exp/kernels/kv_q4.hpp"
 
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +25,11 @@ extern "C" cudaError_t __wrap_cudaMemcpy(void* dst, const void* src, size_t n, c
     std::memcpy(dst, src, n);
     return cudaSuccess;
 }
+// the checkpoint transfer queues its copies and waits on the stream once: the same fault points as blocking copies
+extern "C" cudaError_t __wrap_cudaMemcpyAsync(void* dst, const void* src, size_t n, cudaMemcpyKind kind, cudaStream_t) {
+    return __wrap_cudaMemcpy(dst, src, n, kind);
+}
+extern "C" cudaError_t __wrap_cudaStreamSynchronize(cudaStream_t) { return cudaSuccess; }
 extern "C" cudaError_t __wrap_cudaDeviceSynchronize() {
     return ++sync_calls == fail_sync ? cudaErrorUnknown : cudaSuccess;
 }
@@ -42,7 +48,7 @@ struct Pools {
     std::array<std::vector<uint8_t>, 8> data;
     Pools(const ModelGeometry& g, int format) {
         st.max_cells = 96; st.n_pages = st.n_slots = 24; st.idx_pooled_rows = 26;
-        st.kv_int8 = format == 1; st.kv_q4 = format == 2;
+        st.kv_int8 = format == 1; st.kv_q4 = format == 2; st.kv_fp4 = format == 2;
         const size_t per = format == 2 ? basalt::kernels::kv_q4_bytes_per_head((int) g.head_dim)
                                       : g.head_dim * (format == 1 ? 1 : 2);
         data[0].resize(96 * g.n_head_kv * per, 0xa5); data[1] = data[0];
@@ -55,12 +61,12 @@ struct Pools {
             st.k_q = (int8_t*) data[0].data(); st.v_q = (int8_t*) data[1].data();
             st.k_scale = (uint16_t*) data[2].data(); st.v_scale = (uint16_t*) data[3].data();
         } else { st.k_pool = (uint16_t*) data[0].data(); st.v_pool = (uint16_t*) data[1].data(); }
-        st.idx_pooled = (float*) data[4].data(); st.idx_tail = (float*) data[5].data();
+        st.idx_pooled = (float*) data[4].data(); st.idx_pooled_stride = g.idx_key_dim; st.idx_tail = (float*) data[5].data();
         st.idx_dead = (float*) data[6].data(); st.idx_block_pos = (int32_t*) data[7].data();
     }
     ConversationKv image(const ModelGeometry& g, bool index) const {
         ConversationKv k;
-        k.format = qsa_kv_format(st); k.cells = 12; k.page_size = 4;
+        k.format = st.kv_fp4 ? 4 : qsa_kv_format(st); k.cells = 12; k.page_size = 4;
         k.heads = g.n_head_kv; k.head_dim = g.head_dim; k.idx_dim = g.idx_key_dim;
         k.pooled_rows = index ? 3 : 0;
         k.k.resize(data[0].size() / 8, 13); k.v = k.k;
@@ -97,9 +103,9 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
         c.ids.resize(tokens);
         for (size_t i = 0; i < tokens; ++i) c.ids[i] = (int32_t) i + 1;
         c.imgs = {{1, 44}};
-        c.gdn.resize(z.gdn, 13); c.ple.resize(ple ? z.ple : 0, 13);
-        c.tails.resize(g.n_qsa_layers() * z.tail, 13); c.dead.resize(g.n_qsa_layers() * z.dead, 13);
-        c.block_pos.resize(g.n_qsa_layers() * z.block_pos, 13);
+        c.state_a.resize(z.gdn, 13); c.state_b.resize(ple ? z.ple : 0, 13);
+        c.state_c.resize(g.n_qsa_layers() * z.tail, 13); c.state_d.resize(g.n_qsa_layers() * z.dead, 13);
+        c.state_e.resize(g.n_qsa_layers() * z.block_pos, 13);
         return c;
     };
     image.live = checkpoint(9); image.checkpoints.push_back(checkpoint(5));
@@ -127,18 +133,18 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     reject([](auto& s){s.live.stage_parts.emplace_back();}, "layer-split live state rejected before writes");
     reject([](auto& s){s.checkpoints[0].stage_parts.emplace_back();}, "layer-split checkpoint rejected before writes");
     reject([](auto& s){s.kv.pop_back();}, "missing KV layer rejected");
-    reject([](auto& s){s.live.gdn.pop_back();}, "bad live recurrence rejected");
-    reject([](auto& s){s.checkpoints.back().gdn.pop_back();}, "bad retained checkpoint rejected");
+    reject([](auto& s){s.live.state_a.pop_back();}, "bad live recurrence rejected");
+    reject([](auto& s){s.checkpoints.back().state_a.pop_back();}, "bad retained checkpoint rejected");
     reject([](auto& s){s.checkpoints.back().ids[0] = 99;}, "foreign checkpoint prefix rejected");
     reject([](auto& s){s.checkpoints.back().imgs[0].hash++;}, "foreign checkpoint image rejected");
     reject([](auto& s){s.live.imgs[0].start = -1;}, "negative image position rejected");
     reject([](auto& s){s.live.ids[0] = -1;}, "negative live token rejected");
-    reject([](auto& s){s.live.ple.push_back(0);}, "PLE size/enabled mismatch rejected");
-    reject([](auto& s){s.live.tails.push_back(0);}, "tail size/zero-QSA mismatch rejected");
+    reject([](auto& s){s.live.state_b.push_back(0);}, "PLE size/enabled mismatch rejected");
+    reject([](auto& s){s.live.state_c.push_back(0);}, "tail size/zero-QSA mismatch rejected");
     if (!zero_qsa) {
         reject([](auto& s){s.kv[1].pooled.pop_back();}, "late indexer spare row corruption rejected");
-        reject([](auto& s){s.live.dead.pop_back();}, "missing indexer spare key rejected");
-        reject([](auto& s){s.live.block_pos.pop_back();}, "missing indexer metadata rejected");
+        reject([](auto& s){s.live.state_d.pop_back();}, "missing indexer spare key rejected");
+        reject([](auto& s){s.live.state_e.pop_back();}, "missing indexer metadata rejected");
         ss.qsa_states = nullptr;
         check(!conversation_snapshot_validate(image,ss,g,draft.st,error), "missing QSA targets rejected");
         ss.qsa_states = layers.data();
@@ -151,8 +157,8 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
               "carved session sizes cover the owned rows only");
         check(!conversation_checkpoint_validate(image.live,stage,g,error), "whole-model checkpoint rejected by a carve");
         ConversationCheckpoint part = image.live;
-        part.gdn.resize(zs.gdn); part.tails.resize(zs.tail); part.dead.resize(zs.dead);
-        part.block_pos.resize(zs.block_pos);
+        part.state_a.resize(zs.gdn); part.state_c.resize(zs.tail); part.state_d.resize(zs.dead);
+        part.state_e.resize(zs.block_pos);
         check(conversation_checkpoint_validate(part,stage,g,error), "carve-sized checkpoint validates");
         check(!conversation_snapshot_validate(image,stage,g,draft.st,error), "whole-model snapshot rejected by a carve");
         stage.qsa_alloc = 2;
@@ -193,7 +199,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     check(conversation_snapshot_restore(image,ss,g,draft.st,error)==ConversationRestore::restored,
           "injected host transfer backend completes a valid restore");
     auto same=[](const auto& a,const auto& b){ return std::equal(a.begin(),a.end(),b.begin(),b.end()); };
-    check(same(gdn,image.live.gdn) && same(history,image.live.ple) && ss.ple_prev[0]==8 && ss.ple_prev[1]==9,
+    check(same(gdn,image.live.state_a) && same(history,image.live.state_b) && ss.ple_prev[0]==8 && ss.ple_prev[1]==9,
           "successful restore publishes correct running state and PLE window");
     uint64_t fingerprint = 0;
     check(conversation_kv_verify(image.kv.back(),draft.st,g,9,false,fingerprint,error), "read-back verifies complete draft payload");
@@ -215,7 +221,7 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
     if (!saved_incrementally) std::fprintf(stderr,"capture error: %s\n",error.c_str());
     check(saved_incrementally, "incremental capture through host backend");
     check(reused > 0 && copied_bytes + reused == full_copies, "reused byte count measures transfers actually omitted");
-    check(incremental.bytes() <= peak && incremental.live.gdn == full.live.gdn, "running state refreshed within admitted allocation");
+    check(incremental.bytes() <= peak && incremental.live.state_a == full.live.state_a, "running state refreshed within admitted allocation");
     for (size_t i=0;i<full.kv.size();++i)
         check(incremental.kv[i].k==full.kv[i].k && incremental.kv[i].v==full.kv[i].v &&
               incremental.kv[i].k_scale==full.kv[i].k_scale && incremental.kv[i].v_scale==full.kv[i].v_scale &&
@@ -235,6 +241,40 @@ void fixture(int format, int experts, bool zero_qsa, bool ple) {
 }
 
 int main() {
+    {
+        ModelGeometry g;
+        g.n_head_kv = 2; g.head_dim = 128; g.idx_key_dim = 8;
+        QsaState st;
+        st.max_cells = 8192; st.n_pages = st.n_slots = 2048;
+        st.idx_pooled_rows = 4096; st.kv_int8 = true;
+        std::vector<size_t> before, after;
+        check(conversation_kv_bytes(st, g, 4096, true, nullptr, &before) > 0 &&
+              conversation_kv_bytes(st, g, 4096 + 257, true, nullptr, &after) > 0,
+              "real KV sizing crosses the runtime's 256-position refresh window");
+        for (size_t& n : before) n += std::min<size_t>(65536, ConversationBuffer::segment_bytes - n);
+        ConversationPrefault initial(before);
+        while (initial.fill_one([](size_t) { return true; })) {}
+        ConversationSegmentPool pool;
+        initial.close(&pool);
+        const size_t held = pool.bytes(), credit = pool.reusable_bytes(after);
+        auto missing = pool.retain_for(after);
+        check(credit > 0 && !missing.empty() && missing.size() < after.size() && pool.bytes() > 0 && pool.bytes() <= held,
+              "+257 growth retains compatible scale/index buffers while identifying larger KV deficits");
+        ConversationPrefault growth(missing);
+        while (growth.fill_one([](size_t) { return true; })) {}
+        growth.close(&pool);
+        size_t wanted = 0;
+        for (size_t n : after) wanted += n;
+        check(pool.reusable_bytes(after) == wanted,
+              "real grown KV layout receives full capture credit after a supplemental close");
+        for (size_t n : after) {
+            ConversationBuffer captured;
+            captured.resize_for_overwrite(n, &pool);
+        }
+        check(pool.reusable_bytes(after) < wanted,
+              "capture consumes grown ready buffers instead of counting stale credit");
+    }
+
     for (int format : {0,1,2}) for (int experts : {256,512})
         for (bool zero_qsa : {false,true}) for (bool ple : {false,true}) fixture(format,experts,zero_qsa,ple);
     std::printf("conversation_validation_test: %d host-only checks passed\n", checks);

@@ -5,9 +5,11 @@
 // minimum plus VirtualLock on Windows.
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <string_view>
 
 namespace basalt::platform {
 
@@ -34,6 +36,89 @@ void* alloc_aligned(size_t bytes, size_t alignment);
 /// The matching release for `alloc_aligned`. A null is fine.
 void free_aligned(void* p);
 
+/// Hints to the OS to back [p, p + bytes) with transparent huge pages when available (MADV_HUGEPAGE on Linux;
+/// no-op on Windows). A hint, never an error; null pointers and ranges smaller than 2 MiB are ignored. On Linux,
+/// under a stalling defrag policy (`madvise`, `defer+madvise`, `always`), the hint is budgeted to the kernel's ready
+/// contiguous 2 MiB pages (outside CMA, within cgroup non-reclaim headroom, minus a watermark margin and prior
+/// unfaulted grants) so faults stay on the fast path instead of triggering synchronous reclaim and compaction. When
+/// both `enabled` and `defrag` are `always`, any unbudgeted tail receives MADV_NOHUGEPAGE so default faults do not
+/// stall either.
+void advise_hugepages(void* p, uint64_t bytes);
+/// The opposite hint: base pages for [p, p + bytes) whatever the system default (MADV_NOHUGEPAGE on Linux; no-op on
+/// Windows).
+void advise_no_hugepages(void* p, uint64_t bytes);
+
+/// Whether the huge-page hint is held back from (all or part of) a region that is about to be filled (the defrag
+/// policy would stall the fill): what is not hinted fills on base pages, and `collapse_hugepages` gives it its huge
+/// pages afterwards.
+bool hugepage_hint_withheld();
+
+/// What `collapse_hugepages` did.
+enum class Collapse {
+    Done,        ///< the range's 2 MiB parts were collapsed into huge pages (MADV_COLLAPSE)
+    Deferred,    ///< MADV_COLLAPSE is not available: the range is marked MADV_HUGEPAGE for khugepaged to collapse
+    Unavailable  ///< no transparent huge pages here (not Linux, THP off) or the kernel refused
+};
+
+/// Collapses the 2 MiB-aligned part of [p, p + bytes), a filled anonymous region, into transparent huge pages once
+/// its fill is done, so the fill itself never waits on compaction. Blocks while the kernel compacts: call it from a
+/// thread the load does not wait for. Pages the kernel cannot move (pinned for the GPU) stay as they are.
+Collapse collapse_hugepages(void* p, uint64_t bytes);
+
+/// The transparent-hugepage mode named in `line`, one line of /sys/kernel/mm/transparent_hugepage/{defrag,enabled}
+/// ("always defer defer+madvise [madvise] never"): the bracketed token is the mode in effect. Empty when the line
+/// names none.
+std::string thp_defrag_mode(std::string_view line);
+
+/// Whether a huge-page fault that finds no free huge page would reclaim and compact memory synchronously in the
+/// faulting thread under the defrag mode `mode`: `always` does it for every fault, `madvise` and
+/// `defer+madvise` for MADV_HUGEPAGE ranges. `defer` and `never` fail fast and leave the work to kcompactd, and
+/// an unknown mode reads as no stall.
+bool thp_defrag_stalls(std::string_view mode);
+
+/// Whether unmarked anonymous faults also reclaim and compact synchronously when no free huge page is ready
+/// (`enabled == "always"` and `defrag == "always"`).
+bool thp_default_faults_stall(std::string_view enabled, std::string_view defrag);
+
+/// Ready contiguous huge-page bytes of size `huge_size` (default 2 MiB; read from `hpage_pmd_size` on Linux so
+/// 4 KiB / 16 KiB / 64 KiB kernels all check their real PMD order) parsed from `/proc/buddyinfo` given base
+/// `page_size`. Skips `zone DMA`, and skips `zone DMA32` on nodes that have `Normal`/`Movable`/`HighMem` (where
+/// `lowmem_reserve` protects `DMA32` from user THP faults); across multiple populated NUMA nodes, returns the
+/// smallest populated node's ready bytes times the populated node count so one fragmented node cannot stall faults.
+/// Returns 0 on malformed text or invalid `page_size` / `huge_size`.
+uint64_t thp_ready_huge_bytes(std::string_view buddyinfo, uint64_t page_size, uint64_t huge_size = 2ull << 20);
+
+/// Inputs for deciding how many bytes of a huge-page request can safely take MADV_HUGEPAGE without triggering
+/// synchronous reclaim or compaction under a stalling defrag policy.
+struct ThpBudgetInput {
+    std::string_view enabled;
+    std::string_view defrag;
+    uint64_t request = 0;
+    uint64_t ready_huge = 0;
+    uint64_t mem_free = 0;
+    uint64_t cma_free = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
+    uint64_t total_ram = 0;
+    uint64_t outstanding = 0;
+    uint64_t huge_size = 2ull << 20;
+};
+
+/// How many bytes (a multiple of `in.huge_size`, at most `in.request`) may safely receive MADV_HUGEPAGE without stalling.
+uint64_t thp_safe_huge_bytes(const ThpBudgetInput& in);
+
+/// Tracks unfaulted THP grants across sequential allocations before demand-faulting fills them. Uses this process's
+/// resident size (`rss_bytes`) growth and virtual size (`vsize_bytes`) shrinkage to retire materialized or unmapped
+/// grants without being skewed by other processes' memory changes.
+struct ThpBudgetTracker {
+    bool initialized = false;
+    uint64_t last_rss = 0;
+    uint64_t last_vsize = 0;
+    uint64_t outstanding = 0;
+
+    uint64_t reserve(ThpBudgetInput in, uint64_t rss_bytes, uint64_t vsize_bytes);
+    void release(uint64_t bytes);
+};
+
 /// Asks the OS to give back what it holds for [off, off + bytes) of a mapped file view that starts at `base` and is
 /// `view_bytes` long: the range widened to whole pages, because those are what can be given back, and clipped to the
 /// view. False when the OS refused or the range leaves the view. Windows takes the pages out of the process's working
@@ -59,84 +144,103 @@ void free_region(void* mapping_base, uint64_t mapping_bytes);
 /// The most host memory the GPU may map page-locked before its shared-memory segment is full, when the OS limits it
 /// beneath the driver's own refusal (`why` names where the figure comes from); false when it does not, and the driver's
 /// refusal is the limit.
-bool pin_budget(uint64_t& limit, std::string& why);
+bool pin_budget(uint64_t& limit, std::string& why, const char* luid = nullptr,
+                uint32_t node_mask = 0, bool shared_mapping = false);
+
+// Portable registrations consume each WDDM adapter's host-side non-local budget where it has one; an adapter with no
+// dedicated video memory has none, and there the driver's own refusal is the limit. Host VMM instead backs the
+// CPU tier without registering the same pages on every adapter; other platforms keep their existing allocation path.
+#if defined(_WIN32)
+inline constexpr bool kBoundHostRegistration = true;
+inline constexpr bool kPreferHostVmm = true;
+#else
+inline constexpr bool kBoundHostRegistration = false;
+inline constexpr bool kPreferHostVmm = false;
+#endif
+uint64_t system_page_size();
+inline uint64_t pin_reserve(uint64_t budget) { return budget / 20 > (1ull << 30) ? budget / 20 : (1ull << 30); }
 
 /// The machine's physical RAM in bytes (0 when unknown).
 uint64_t total_physical_memory();
 
-/// The RAM the OS can hand out without paging, in bytes (0 when unknown).
+/// Required cgroup-v2 usage counters for the conservative cache-reclaim allowance.
+struct CgroupMemoryStat {
+    uint64_t current = 0;
+    uint64_t inactive_file = 0;
+    uint64_t file_dirty = 0;
+    uint64_t file_writeback = 0;
+    bool valid = false;
+    uint64_t file = 0;  // page cache, active + inactive; 0 when memory.stat does not report it
+    uint64_t shmem = 0; // the part of `file` that is shared memory (pinned host buffers among it): never reclaimed
+};
+
+/// Parse a cgroup-v2 memory.stat text (inactive_file, file_dirty, file_writeback required; file and shmem optional).
+/// False on a malformed or incomplete text.
+bool parse_cgroup_memory_stat(const std::string& text, uint64_t current, CgroupMemoryStat& stat);
+
+/// Calculate additional bytes under a finite cgroup limit after reclaiming clean file cache.
+/// Returns false when the required memory.stat counters were unavailable.
+bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64_t& bytes);
+
+/// the RAM this process can get.  `available`: MemAvailable, lowered to the room under the tightest cgroup limit;
+/// `cgroup_limit`: that tightest limit itself (v2 memory.max of the group and its ancestors, or v1
+/// memory.limit_in_bytes), ~0 when there is none - what a container can never exceed.  `pinnable`: the part of
+/// `available` that page-locked memory may take: the CMA pageblocks (the larger of CmaTotal and CmaFree) are left out,
+/// since a long-term pin moves its pages out of them and never into them.  `free`, `cma_free` and `cma_total`: the
+/// host's free pages (MemFree), the free pages in its CMA pageblocks (CmaFree) and their size (CmaTotal), 0 where the
+/// OS gives none of them; they are read even when a cgroup file is malformed.
+struct HostMemory {
+    uint64_t available = 0;
+    uint64_t cgroup_limit = ~uint64_t{0};
+    uint64_t pinnable = 0;
+    uint64_t free = 0, cma_free = 0, cma_total = 0;
+    uint64_t cgroup_free = ~uint64_t{0};
+};
+
+/// This reads `meminfo`, `self_cgroup` and the cgroup tree under `cgroup_root` (the parameters are for tests; an
+/// empty one is the system's own file, see platform::meminfo_path - and on a system with none, the OS's available-RAM
+/// reading is the whole answer and no container limit is tighter than it).  A v1 memory controller line wins over the unified line (the hybrid layout): v1 reads
+/// `<root>/memory/<path>` (memory.limit_in_bytes - memory.usage_in_bytes, clean inactive file cache counted as free),
+/// v2 reads `<root>/<path>` (memory.max, memory.current, memory.stat).  A group not visible here is read at the mount's
+/// root (a container's own namespace); groups without a readable limit add none; no cgroup file or line is MemAvailable
+/// alone.  False when MemAvailable is missing or a visible v2 limit or its memory.stat is malformed.
+bool host_available_memory(HostMemory& m, const std::string& meminfo = "", const std::string& self_cgroup = "",
+                           const std::string& cgroup_root = "");
+
+/// The RAM this process can get without paging, in bytes (0 when unknown): host_available_memory of the system's own
+/// files, so a container's memory limit lowers it as it does the RAM tiers' plan; the OS reading where that fails.
 uint64_t available_memory();
+/// The same reading for page-locked memory: HostMemory::pinnable, or the OS reading less the CMA pageblocks where that
+/// fails.
+uint64_t pinnable_memory();
+/// What the OS could still commit, as a note for a failed allocation's message: "; <free> of commit charge free out of
+/// <limit> (RAM plus page file), <ram> of RAM".  Windows charges GPU allocations and page-locked RAM to that limit, so
+/// the note tells a full commit charge from a lack of RAM.  Empty where allocations are not charged to a commit limit.
+std::string commit_headroom_note();
 
-/// What the OS could still commit, in bytes. A page-locked or fully reserved region is charged against RAM and the
-/// page file together, so on Windows this is the free part of that pair - the reading a refused allocation names.
-/// Linux keeps no separate charge, so there it is the available-RAM reading (0 when unknown).
-uint64_t commit_headroom();
-
-/// The RAM left alone by anything that locks or fills memory: the larger of 2 GiB and 5% of the machine's RAM.
-uint64_t ram_margin();
-
-/// Host RAM the engine takes after the resident expert copy is sized and before it serves: the GPU libraries' own
-/// host memory, the prompt path's and the verifier's staging.  A resident copy leaves this much beside the margin.
-inline constexpr uint64_t kLateHostBytes = 2ull << 30;
-
-/// Host RAM one running request allocates beside its checkpoints and images: token lists, the reply, the server
-/// process's own buffers.
-inline constexpr uint64_t kRequestHostBytes = 256ull << 20;
+/// The RAM left free for the rest of the system (--ram-reserve-mib): the expert tiers leave it, and while serving the
+/// RAM guard holds that line.  0: nothing is kept and the guard is off.
+uint64_t ram_reserve();
+void set_ram_reserve(uint64_t bytes);
+inline constexpr uint64_t kDefaultRamReserveBytes = 2ull << 30;
 
 /// The expert bytes one prompt chunk may read from the expert file for the slots it borrows from the GPU cache (the
 /// chunk is sized to stay within it).
 inline constexpr uint64_t kPromptFileReadBytes = 3584ull << 20;
 
-/// The least RAM kept for the OS file cache while any expert is read from the file.
-inline constexpr uint64_t kMinFileCacheBytes = 4ull << 30;
-
-/// The RAM the OS file cache needs beside ram_margin() while `file_bytes` of the `complement_bytes` experts no GPU
-/// tier holds are read from the file through it (0: nothing is read from the file).  A prompt chunk reads
-/// `prompt_file_bytes` for the lent slots whose experts the RAM copy does not keep (at most kPromptFileReadBytes),
-/// plus the file-held experts of the layer it computes and of the next one it reads ahead: two layers' file-held
-/// share (`largest_layer_bytes`, every expert of the largest layer, scaled by file_bytes / complement_bytes).
-/// Pages evicted before that pass is over are read again, and the reclaim then runs at drive speed.
-inline uint64_t file_cache_floor(uint64_t file_bytes, uint64_t complement_bytes, uint64_t largest_layer_bytes,
-                                 uint64_t prompt_file_bytes) {
-    if (file_bytes == 0) return 0;
-    const double share = complement_bytes > file_bytes ? (double) file_bytes / (double) complement_bytes : 1.0;
-    const uint64_t layer_file = (uint64_t) ((double) largest_layer_bytes * share) + 1;
-    const uint64_t pass = prompt_file_bytes + 2 * layer_file;
-    return pass > kMinFileCacheBytes ? pass : kMinFileCacheBytes;
-}
-
-/// The RAM left free once the experts are placed: `margin` (ram_margin()) plus the file cache's floor.
-inline uint64_t ram_floor(uint64_t margin, uint64_t file_bytes, uint64_t complement_bytes, uint64_t largest_layer_bytes,
-                          uint64_t prompt_file_bytes) {
-    return margin + file_cache_floor(file_bytes, complement_bytes, largest_layer_bytes, prompt_file_bytes);
-}
-
-/// The serve guard's floor (see ram_level): the margin plus one prompt chunk's file reads when experts are read from
-/// the file (the margin alone when none are).  Below ram_floor() by the two layers' read-ahead, so the engine's own
-/// growth after the load (conversation cache, an image's buffers) does not reach it on a machine still sized as asked.
-inline uint64_t ram_guard_floor(uint64_t margin, uint64_t file_bytes, uint64_t prompt_file_bytes) {
-    return margin + (file_bytes > 0 ? prompt_file_bytes : 0);
-}
-
-/// The largest RAM copy that leaves `floor` free, with `avail` bytes available and `late` bytes still to be taken by
-/// the engine after the copy.
-inline uint64_t max_safe_copy(uint64_t avail, uint64_t late, uint64_t floor) {
-    return avail > late + floor ? avail - late - floor : 0;
-}
-
-/// The RAM a page-locked or fully resident allocation may take now: available_memory() less ram_margin().  `known`
-/// is false when the OS gives no reading (nothing is refused then).
-uint64_t ram_budget(bool* known = nullptr);
+/// The RAM a page-locked or fully resident allocation may take now: HostMemory::pinnable (`available` when it is not
+/// `pinned`) less ram_reserve().  `known` is false when the OS gives no reading (nothing is refused then).
+uint64_t ram_budget(bool* known = nullptr, bool pinned = true);
 
 /// Polls available_memory() until `stop_memory_watchdog`.  Below `floor_bytes` it prints a `basalt error:` line and
-/// _exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
+/// hard_exit(1)s, so a load that is exhausting RAM ends before the machine starts to swap.
 void start_memory_watchdog(uint64_t floor_bytes);
 /// Tells the watchdog the load builds a resident RAM copy of the experts (`resident`) and how big it is so far, so
 /// its error names the copy's cap instead of the resident mode.
 void watch_resident_ram(bool resident, uint64_t copy_bytes);
 /// The line the watchdog prints when RAM runs out: `avail` bytes free, `resident` for the resident-copy mode with a
-/// copy of `copy_bytes`, `margin` the free RAM to keep. A budget flag is named only when it could shrink the copy.
-std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t margin);
+/// copy of `copy_bytes`, `reserve` the free RAM to keep. A budget flag is named only when it could shrink the copy.
+std::string ram_exhausted_message(uint64_t avail, bool resident, uint64_t copy_bytes, uint64_t reserve);
 void stop_memory_watchdog();
 
 /// Whether an available-RAM reading of `avail` is below `floor` (a reading of 0, unknown, is not).
@@ -160,6 +264,13 @@ enum class RamLevel { Ok, Low, Critical };
 /// Below this much available RAM a running request stops whatever the stall reading says: what a request still
 /// allocates (its own buffers, a checkpoint) plus room for the OS to compress or drop other programs' idle pages.
 inline constexpr uint64_t kRamHardFloor = 1ull << 30;
+/// The hard floor paired with a serving guard `floor`: `kRamHardFloor` for reserves of 2 GiB and above, and
+/// `floor / 2` below that so an explicit smaller `--ram-reserve-mib` (such as 1024) still keeps a `Low` grace
+/// window between the guard and the hard floor.
+inline uint64_t ram_hard_floor(uint64_t floor) {
+    const uint64_t half = floor / 2;
+    return half < kRamHardFloor ? half : kRamHardFloor;
+}
 /// The shares of time (percent, averaged over ten seconds) in which some task, or every task, waited on memory, above
 /// which RAM below the guard's floor is critical: tasks then wait on memory most of the time (thrashing). One program
 /// reclaiming into compressed swap stays below them, even when it is the only task running and so stalls `full` too.
@@ -206,6 +317,21 @@ struct BelowFloorClock {
     }
 };
 
+/// A polling sample belongs to the running period in which it was started. Pause transitions are serialized by the
+/// judgement lock; polling takes an epoch without holding that lock during OS reads or view reclamation.
+class RamGuardEpoch {
+    std::atomic<uint64_t> epoch_{0};
+
+public:
+    uint64_t sample() const { return epoch_.load(); }
+    static bool paused(uint64_t epoch) { return (epoch & 1) != 0; }
+    bool accepts(uint64_t epoch) const { return !paused(epoch) && sample() == epoch; }
+    void set_paused(bool pause) {
+        const uint64_t epoch = sample();
+        if (pause != paused(epoch)) epoch_.store(epoch + 1);
+    }
+};
+
 /// The guard's level for an available-RAM reading `avail` (0 = unknown) against `floor`, the hard floor `hard` and
 /// the stall reading. Without a stall reading, below the floor is critical once the reading has stayed there for
 /// `below_ms` >= kRamSustainedMs; a shorter dip is low. Under the hard floor it is critical at once.
@@ -232,13 +358,33 @@ std::string ram_stop_message(uint64_t avail, uint64_t floor, uint64_t hard, cons
 /// While serving: polls available_memory() against `floor_bytes` (and, below it, memory_stalls()) and keeps the
 /// level for ram_guard_level. Nothing is shrunk or exited here; the serve loop acts on the level.
 void start_ram_guard(uint64_t floor_bytes);
-/// The level of the guard's last reading; `avail`, `floor` and `stalls` get the reading it was judged on.
+/// The level of the guard's last reading. Requesting `avail` or `stalls` returns fields from that sample.
+/// A floor-only read returns the configured floor.
 RamLevel ram_guard_level(uint64_t* avail = nullptr, uint64_t* floor = nullptr, MemoryStalls* stalls = nullptr);
 /// How many times the reading has gone below the floor since the guard started: the serve loop sheds once per drop.
 uint64_t ram_guard_drops();
 /// Pauses the guard (`paused`): its readings are not judged, and the level stays the last one judged; for a sleeping
 /// engine, whose GPU state the driver holds in RAM until the wake. Unpausing judges a fresh reading before it returns.
 void ram_guard_pause(bool paused);
+/// A successful Windows reading is bounded by both free physical RAM and remaining commit.
+/// Zero means a failed query to the guard and the RAM planner. Encode exhaustion as one byte,
+/// below a single page, so the guard still sees the hard floor and the planner sees a known limit.
+inline uint64_t capped_commit_available(uint64_t avail_phys, uint64_t avail_commit) {
+    const uint64_t available = avail_phys < avail_commit ? avail_phys : avail_commit;
+    return available == 0 ? 1 : available;
+}
+
+/// Minimum allocation size backed directly by the OS on platforms whose CRT heap retains freed large blocks.
+constexpr size_t kReclaimableAllocThreshold = 256 * 1024;
+
+/// Allocates `bytes` of writable host memory that returns to the OS immediately on `free_reclaimable`.
+/// On Windows, blocks at or above `kReclaimableAllocThreshold` use VirtualAlloc/VirtualFree so releasing parked
+/// conversation buffers returns commit charge instead of stranding it in the CRT heap. Smaller blocks and POSIX
+/// builds (where glibc uses mmap/munmap for large blocks) fall back to `::operator new`.
+/// Throws `std::bad_alloc` on failure.
+void* alloc_reclaimable(size_t bytes);
+void free_reclaimable(void* p, size_t bytes) noexcept;
+
 /// Hands the heap's free pages back to the OS (best effort).
 void release_free_heap();
 /// A mapped file view the guard gives back (drop_mapped_view) when a reading comes within 1 GiB of its floor, then
@@ -247,6 +393,10 @@ void release_free_heap();
 /// them in MemAvailable; without this the guard would stop a request over pages the OS can reclaim.
 /// A null `base` withdraws the view; once that returns, the guard no longer touches it, so it can be unmapped.
 void ram_guard_reclaim_view(const void* base, uint64_t bytes);
+
+/// Gives that view back now, whatever the reading: for an admission that needs more free RAM than the guard's lead
+/// covers (a long conversation's image), so that it is not refused over pages the OS can reclaim.
+void ram_guard_reclaim_now();
 
 /// Whether the OS file cache could keep the `read_bytes` the expert file is read for, beside
 /// `arena_bytes` of RAM held by the engine's own copy of the experts and `margin` for everything else, with `avail`
@@ -265,6 +415,10 @@ bool read_ahead_enabled();
 /// hint the pages still arrive - one fault at a time, where they are touched.  The range is asked for in 128 KiB
 /// windows, which keeps the reads in flight bounded.  Only a mapped view is reached this way.
 void advise_willneed(const void* p, uint64_t bytes);
+/// The same for several mapped ranges at once. The entries of one prefetch ask are read side by side, while a
+/// separate ask per range serializes them; batching the ranges keeps the storage queue full. A hint, never an
+/// error, and only a mapped view is reached this way.
+void advise_willneed(const void* const* addrs, const uint64_t* sizes, size_t n);
 /// The same for [offset, offset + bytes) of an open descriptor.  Linux asks its page cache.  Windows asks nothing:
 /// the cache manager takes no range hint for a handle, and a read through a descriptor is a cached read unless the
 /// caller opted out of that cache - which already reads ahead around a sequential reader.  Bytes reached only

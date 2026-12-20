@@ -124,6 +124,15 @@ class PieceMemo(unittest.TestCase):
             self.assertEqual(memo.encode(s), plain.encode(s))
         self.assertLessEqual(len(memo._piece_ids), 5)
 
+    def test_long_runs_do_not_stay_in_the_memo(self):
+        memo, plain = make(*self.data), make(*self.data, cap=0)
+        for n in range(4096, 4104):
+            text = "a" * n
+            self.assertEqual(memo.encode(text), plain.encode(text))
+        self.assertFalse(any(len(piece) >= 4096 for piece in memo._piece_ids))
+        memo.encode("short")
+        self.assertTrue(memo._piece_ids)
+
     def test_cached_lists_not_aliased(self):
         memo = make(*self.data)
         a = memo.encode("hello world")
@@ -142,6 +151,154 @@ class Extract(unittest.TestCase):
             for name in ("merges.txt", "tokenizer.json", "chat_template.jinja"):
                 data = (Path(d) / "tokenizer" / name).read_bytes()
                 self.assertTrue(b"\n" in data and b"\r" not in data, "%s: lines do not end in LF alone" % name)
+
+
+class PreTokenizer(unittest.TestCase):
+    """The pre-tokenizer a pack names is the one it gets: the wrong regex splits a prompt differently from the
+    reference engine, and a round trip of the pieces back to text cannot show that."""
+
+    def make(self, pre):
+        tokens, merges, types = synthetic(CORPUS)
+        return T.Tokenizer(tokens, merges, types, pre=pre)
+
+    def test_glm4_split(self):
+        tk = self.make("glm4")
+        self.assertTrue(tk.ignore_merges)                                     # llama.cpp gives CHATGLM4 ignore_merges
+        self.assertEqual(tk._split("1234567890"), ["123", "456", "789", "0"])   # digit runs of at most three
+        self.assertEqual(tk._split("it's here"), ["it", "'s", " here"])         # the contraction stays its own piece
+        self.assertEqual(tk._split("  blank  "), [" ", " blank", "  "])         # a space run splits at the word
+
+    def test_glm5_is_the_same_pre_tokenizer(self):
+        glm4, glm5 = self.make("glm4"), self.make("glm5")
+        self.assertTrue(glm5.ignore_merges)
+        for text in CORPUS:
+            self.assertEqual(glm4._split(text), glm5._split(text), text[:20])
+
+    def test_a_pack_names_the_pattern_it_split_with(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "glm4"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "glm4")
+        self.assertEqual(cfg["pre_patterns"], T.GLM4_PATTERNS)
+        self.assertIn("CHATGLM4", cfg["pre_pattern_source"])
+
+    def test_tekken_matches_mistral5(self):
+        m5, tk = self.make("mistral5"), self.make("tekken")
+        self.assertTrue(tk.ignore_merges)
+        for text in (*CORPUS, "100.86.208.53", "2026-12-19", "1234567890", "it's here", "  blank  "):
+            self.assertEqual(m5._split(text), tk._split(text), text[:20])
+        self.assertEqual(tk._split("100.86.208.53"), ["100", ".", "86", ".", "208", ".", "53"])
+        self.assertEqual(tk._split("2026-12-19"), ["2", "026", "-", "12", "-", "19"])
+
+    def test_tekken_extract_metadata(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "tekken"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "tekken")
+        self.assertEqual(cfg["pre_patterns"], T.MISTRAL5_PATTERNS)
+        self.assertIn("TEKKEN", cfg["pre_pattern_source"])
+
+    def test_gpt4o_matches_inkling2(self):
+        ink, g4o = self.make("inkling2"), self.make("gpt-4o")
+        self.assertTrue(g4o.ignore_merges)
+        for text in (*CORPUS, "100.86.208.53", "2026-12-19", "1234567890", "it's here", "  blank  "):
+            self.assertEqual(ink._split(text), g4o._split(text), text[:20])
+
+    def test_gpt4o_extract_metadata(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "gpt-4o"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "gpt-4o")
+        self.assertEqual(cfg["pre_patterns"], T.INKLING2_PATTERNS)
+        self.assertIn("GPT4O", cfg["pre_pattern_source"])
+
+    def test_ernie55_split(self):
+        tk = self.make("ernie55")
+        self.assertFalse(tk.ignore_merges)
+        cases = [
+            ("", []),
+            ("7", ["7"]),
+            ("123", ["123"]),
+            ("1234", ["1", "234"]),
+            ("12345", ["12", "345"]),
+            ("123456", ["123", "456"]),
+            ("1234567", ["1", "234", "567"]),
+            ("ERNIE 5.5 has 280000 params", ["ERNIE", " ", "5", ".", "5", " has", " ", "280", "000", " params"]),
+            ("Hello世界12345!", ["Hello", "世界", "12", "345", "!"]),
+            ("foo.bar", ["foo", ".bar"]),
+            ("テスト12345", ["テスト", "12", "345"]),
+        ]
+        for text, want in cases:
+            self.assertEqual(tk._split(text), want, text)
+
+    def test_ernie55_extract_metadata(self):
+        tokens, merges, types = synthetic(CORPUS)
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": tokens, "tokenizer.ggml.merges": merges,
+              "tokenizer.ggml.token_type": types, "tokenizer.ggml.pre": "ernie55"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "ernie55")
+        self.assertEqual(cfg["pre_patterns"], T.ERNIE55_PATTERNS)
+        self.assertNotIn("pre_pattern", cfg)
+        self.assertIn("ernie55", cfg["pre_pattern_source"])
+        self.assertNotIn("QWEN35", cfg["pre_pattern_source"])
+
+
+class Qwen4PreTokenizer(unittest.TestCase):
+    """`qwen4`: Qwen3.5's split with ignore_merges (the checkpoint is tiktoken-encoded). Compared with the `tokenizers` library, the
+    reference of the checkpoint's own tokenizer.json, on a vocabulary that holds whole words its merges cannot build."""
+
+    TEXTS = [t for t in CORPUS if "<" not in t and "\x00" not in t] + [
+        "The quick brown fox, hello world.", "hello hello  world\n\nHello", "tokenizer tokenization tokenizers", "x = a + b * 2"]
+
+    @classmethod
+    def setUpClass(cls):
+        tokens, merges, types = synthetic(CORPUS * 2)
+        spell = lambda w: "".join(T.BYTE_TO_UNICODE[b] for b in w.encode())
+        have = set(tokens)
+        for w in (" the", "hello", " hello", " world", "Hello", "tokenizer", " tokenization", "quick", " brown"):
+            if spell(w) not in have:
+                tokens.append(spell(w))
+                types.append(1)
+        cls.tokens, cls.merges, cls.types = tokens, merges, types
+
+    def test_the_split_is_qwen35s_and_merges_are_ignored(self):
+        q4 = T.Tokenizer(self.tokens, self.merges, self.types, pre="qwen4")
+        q35 = T.Tokenizer(self.tokens, self.merges, self.types, pre="qwen35")
+        self.assertTrue(q4.ignore_merges and not q35.ignore_merges)
+        for s in self.TEXTS:
+            self.assertEqual(q4._split(s), q35._split(s), s[:30])
+        # a whole-word entry no merge sequence builds is one token under ignore_merges, several without
+        self.assertEqual(len(q4.encode("hello")), 1)
+        self.assertGreater(len(q35.encode("hello")), 1)
+
+    def test_ids_equal_the_tokenizers_library(self):
+        try:
+            from tokenizers import Regex, Tokenizer, pre_tokenizers
+            from tokenizers.models import BPE
+        except ImportError:
+            self.skipTest("the tokenizers library is not installed")
+        vocab = {t: i for i, t in enumerate(self.tokens)}
+        ref = Tokenizer(BPE(vocab=vocab, merges=[tuple(m.split(" ")) for m in self.merges], ignore_merges=True))
+        ref.pre_tokenizer = pre_tokenizers.Sequence([pre_tokenizers.Split(Regex(T.QWEN35_PATTERN), "isolated"),
+                                                     pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False)])
+        ours = T.Tokenizer(self.tokens, self.merges, self.types, pre="qwen4")
+        for s in self.TEXTS:
+            self.assertEqual(ours.encode(s), ref.encode(s).ids, s[:30])
+
+    def test_a_pack_names_qwen4(self):
+        md = {"tokenizer.ggml.model": "gpt2", "tokenizer.ggml.tokens": self.tokens, "tokenizer.ggml.merges": self.merges,
+              "tokenizer.ggml.token_type": self.types, "tokenizer.ggml.pre": "qwen4"}
+        with tempfile.TemporaryDirectory() as d:
+            cfg = T.extract_metadata(md, d)
+        self.assertEqual(cfg["pre"], "qwen4")
+        self.assertIn("QWEN35", cfg["pre_pattern_source"])
 
 
 if __name__ == "__main__":

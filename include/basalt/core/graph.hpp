@@ -56,10 +56,13 @@ public:
     /// Start recording everything the caller launches into `stream`.
     bool begin(void* stream, std::string& err);
 
+    /// Launch uses the replay stream's priority for all kernels. Captured keeps each kernel's stream priority.
+    enum class Priority { Launch, Captured };
+
     /// Stop recording, instantiate, and record the completion event.  A capture that produced ZERO nodes is
     /// reported as an error: it means the body did nothing, which is a wiring mistake and NOT an empty graph
     /// to be replayed happily forever.
-    bool end(void* stream, std::string& err);
+    bool end(void* stream, std::string& err, Priority priority = Priority::Launch);
 
     /// Replay.  Does not synchronise.
     bool launch(void* stream, std::string& err) const;
@@ -71,6 +74,9 @@ public:
 
     size_t nodes() const { return nodes_; }
     bool valid() const { return exec_ != nullptr; }
+    /// The CUDA status of the call `begin`/`end` last failed in (cudaSuccess when none did); a failed `end` has released its
+    /// partial graph, so what it held is free again.
+    cudaError_t status() const { return status_; }
 
 private:
     void reset();
@@ -78,6 +84,7 @@ private:
     cudaGraphExec_t exec_ = nullptr;
     cudaEvent_t done_ = nullptr;
     size_t nodes_ = 0;
+    cudaError_t status_ = cudaSuccess;
 };
 
 /// Capture-once, replay-many, keyed by `(layer_type, n_tokens)`.

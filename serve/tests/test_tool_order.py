@@ -9,7 +9,7 @@ from serve.api.responses import request_tools
 from serve.frontend import ChatTemplate, OutputParser, anthropic_to_messages, openai_to_messages
 
 ROOT = Path(__file__).resolve().parents[2]
-TEMPLATE = ChatTemplate(ROOT / "serve/chat_template.jinja")
+TEMPLATE = ChatTemplate.from_file(ROOT / "serve/chat_template.jinja")
 NAMES = ["read", "write", "edit", "bash", "grep", "glob", "fetch", "todo", "task", "ctx7"]
 
 
@@ -30,7 +30,7 @@ def rs(names):
 
 
 def prompt_oa(names):
-    req = {"model": "qwen3.8-flash-next", "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}], "tools": oa(names)}
+    req = {"model": "basalt", "messages": [{"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"}], "tools": oa(names)}
     messages, tools, kw = openai_to_messages(req)
     return TEMPLATE.render(messages, tools, **kw)
 
@@ -53,6 +53,24 @@ class ToolOrder(unittest.TestCase):
             self.rng.shuffle(out)
         return out
 
+    def test_mixed_mcp_tools_keep_their_input_schema(self):
+        names = [f"business_{i}" for i in range(12)] + [f"filesystem_{i}" for i in range(9)]
+        tools = oa(names[:12]) + [{"name": n, "inputSchema": {"type": "object",
+                                 "properties": {"path": {"type": "string"}}}} for n in names[12:]]
+        _, functions, _ = openai_to_messages({"tools": tools})
+        self.assertEqual([f["name"] for f in functions], names)
+        self.assertEqual(functions[13]["parameters"], tools[13]["inputSchema"])
+        self.assertNotIn("inputSchema", functions[13])
+        self.assertNotIn("parameters", tools[13])
+        _, anthropic, _ = anthropic_to_messages({"tools": tools[12:]})
+        self.assertEqual(anthropic[1]["parameters"], tools[13]["inputSchema"])
+        wrapped = {"type": "function", "function": tools[13]}
+        _, one, _ = openai_to_messages({"tools": [wrapped]})
+        self.assertEqual(one[0]["parameters"], tools[13]["inputSchema"])
+        tools[13]["inputSchema"] = "bad"
+        with self.assertRaisesRegex(ValueError, r"tools\[13\]"):
+            openai_to_messages({"tools": tools})
+
     def test_reordered_list_renders_identical_prompt(self):
         first = prompt_oa(NAMES)
         self.assertEqual(prompt_oa(self.shuffled(NAMES)), first)
@@ -66,7 +84,7 @@ class ToolOrder(unittest.TestCase):
     def test_anthropic_and_responses(self):
         def an_names(ns):
             return [t["name"] for t in anthropic_to_messages(
-                {"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": "x"}], "tools": an(ns)})[1]]
+                {"model": "basalt", "messages": [{"role": "user", "content": "x"}], "tools": an(ns)})[1]]
         self.assertEqual(an_names(NAMES), NAMES)
         self.assertEqual(an_names(NAMES[::-1]), NAMES)
         frontend._TOOL_ORDERS.clear()

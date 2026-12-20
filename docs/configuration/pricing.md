@@ -1,12 +1,14 @@
 # Model pricing for clients
 
-An optional top-level `pricing` object in the run config is advertised unchanged in
-`/models` and `/v1/models`, including each `server.model-alias` entry. Clients such as Hermes can use these operator-supplied
-rates to estimate session costs.
+Set `pricing` at the top level of the config to advertise the same rates for every
+model in `/models` and `/v1/models`. Clients such as Hermes use these rates to
+estimate session costs. When serving one model, you can list additional names
+under `server.model-alias`. Each name advertises the same rates.
 
 ```json
 {
-  "server": { "model": "model.basalt", "alias": "local-qwen" },
+  "models": [{ "model": "model.basalt", "alias": "local-qwen" }],
+  "server": { "model-alias": ["hermes-qwen"] },
   "engine": { "max-context": 262144, "kv": "int8" },
   "pricing": {
     "prompt": "0.00000015",

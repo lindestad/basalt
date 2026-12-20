@@ -6,13 +6,11 @@ import subprocess
 import sys
 import tempfile
 import unittest
-import urllib.error
 import urllib.request
 from pathlib import Path
-from unittest import mock
 
 from serve import server
-from serve.config import build_parser, parse_settings, pricing_from_config
+from serve.config import build_parser, model_settings, pricing_from_config
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -46,41 +44,56 @@ class PricingConfig(unittest.TestCase):
     def test_bad_pricing_stops_before_loading_model(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            path.write_text(json.dumps({"pricing": {"prompt": -1}}))
+            path.write_text(json.dumps({"models": [{"model": "absent.basalt"}], "pricing": {"prompt": -1}}))
             result = subprocess.run([sys.executable, "-m", "serve.server", "--config", str(path),
-                                     "--model", "absent.basalt", "--engine-bin", "bin/basalt"],
+                                     "--engine-bin", "bin/basalt"],
                                     cwd=ROOT, capture_output=True, text=True, timeout=15)
         self.assertEqual(result.returncode, 2)
         self.assertIn("pricing.prompt", result.stderr)
         self.assertNotIn("absent.basalt:", result.stderr)
 
+    def test_server_alias_requires_one_model(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps({"models": [{"model": "a.basalt"}, {"model": "b.basalt"}],
+                                        "server": {"model-alias": ["extra"]}}))
+            with self.assertRaisesRegex(ValueError, "model-alias requires a single model"):
+                model_settings(build_parser(), ["--config", str(path)])
+
     def test_config_metadata_is_not_an_engine_flag(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "config.json"
-            path.write_text(json.dumps({"pricing": CARD, "engine": {"max-context": 262144}}))
-            args, _, file_words, cli_words = parse_settings(build_parser(), ["--config", str(path)])
+            path.write_text(json.dumps({"models": [{"model": "a.basalt"}], "pricing": CARD, "engine": {"max-context": 262144}}))
+            args, _, file_words, cli_words = model_settings(build_parser(), ["--config", str(path)])[0]
         self.assertEqual(args.pricing, CARD)
         self.assertEqual(file_words, ["--max-context", "262144"])
         self.assertEqual(cli_words, [])
 
 
-class _Served(Exception):
-    pass
-
-
 class PricingHTTP(unittest.TestCase):
     def listings(self, pricing, aliases=None):
         bodies = {}
-        original_serve = server.serve
-
-        def capture(svc, host=None, port=None):
-            httpd = original_serve(svc, host="127.0.0.1", port=0)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            config = {"server": {"mock-engine": True, "port": 0},
+                      "models": [{"model": "a.basalt", "alias": "local-qwen"}], **pricing}
+            if aliases:
+                config["server"]["model-alias"] = aliases
+            path.write_text(json.dumps(config))
+            args, argv, file_words, cli_words = model_settings(build_parser(), ["--config", str(path)])[0]
+            cfg = server.check_model(args, file_words, cli_words, argv, None, None)
+            svc = server.build_model(args, cfg, None, False, None)
+            svc.api_key = "pricing-test-key"
+            httpd = server.serve(svc, host="127.0.0.1", port=0)
             try:
                 for endpoint in ("/models", "/v1/models"):
                     request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}{endpoint}",
                                                      headers={"Authorization": "Bearer pricing-test-key"})
                     with urllib.request.urlopen(request, timeout=5) as response:
-                        bodies[endpoint] = response.read()
+                        body = json.load(response)
+                        for row in body["data"] + body["models"]:
+                            row.pop("created")
+                        bodies[endpoint] = json.dumps(body)
                 if aliases:
                     request = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/props?model={aliases[0]}",
                                                      headers={"Authorization": "Bearer pricing-test-key"})
@@ -96,21 +109,6 @@ class PricingHTTP(unittest.TestCase):
             finally:
                 httpd.shutdown()
                 httpd.server_close()
-            raise _Served
-
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "config.json"
-            config = {"server": {"mock-engine": True, "alias": "local-qwen", "port": 0,
-                                 "tokenizer": str(Path(directory) / "absent")}, **pricing}
-            if aliases:
-                config["server"]["model-alias"] = aliases
-            path.write_text(json.dumps(config))
-            with mock.patch.object(sys, "argv", ["server.py", "--config", str(path),
-                                                 "--api-key", "pricing-test-key"]), \
-                    mock.patch.object(server, "serve", capture), \
-                    mock.patch.object(sys, "stdout"), mock.patch.object(sys, "stderr"):
-                with self.assertRaises(_Served):
-                    server.main()
         return bodies
 
     def test_absent_null_and_empty_keep_listing_identical(self):

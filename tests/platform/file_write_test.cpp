@@ -1,19 +1,24 @@
 // tests/platform/file_write_test.cpp - the file seam's writes and directory calls: create, write at offsets, flush,
 // read back, list with sizes and write times, replace by rename, touch, remove, nested directories and free space, on a
 // directory with a non-ASCII name (the bytes must reach the OS as UTF-8 on both platforms); where files have modes, the
-// new directories and files are owner-only and an existing directory keeps its mode. CPU only.
+// new directories and files are owner-only and an existing directory keeps its mode; on Linux the scratch directory
+// follows $TMPDIR. CPU only.
 #include "basalt/platform/direct_file.hpp"
 #include "basalt/platform/file.hpp"
+#include "basalt/platform/process.hpp"
 #include "basalt/platform/system.hpp"
 
 #if !defined(_WIN32)
 #include <sys/stat.h>
 #endif
 
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -71,6 +76,37 @@ int main() {
     std::vector<uint8_t> back(data.size());
     fd = open_fd_utf8(a);
     check(fd >= 0 && pread_all(fd, back.data(), back.size(), 0) && back == data, "they read back the same");
+    {
+        // concurrent positional reads across threads, EOF short-read, and non-overlapped file_fd(FILE*) fallback
+        std::atomic<bool> ok{true};
+        std::vector<std::thread> ts;
+        for (int t = 0; t < 4; ++t) {
+            ts.emplace_back([&, t] {
+                std::vector<uint8_t> part(2048);
+                for (int r = 0; r < 64; ++r) {
+                    const uint64_t off = (uint64_t) (((t * 13 + r * 37) % 5) * 2048 + (r & 63));
+                    if (!pread_all(fd, part.data(), part.size(), off) ||
+                        std::memcmp(part.data(), data.data() + off, part.size()) != 0) {
+                        ok.store(false);
+                        return;
+                    }
+                }
+            });
+        }
+        for (auto& th : ts) th.join();
+        check(ok.load(), "concurrent positional reads across threads match");
+        uint8_t tail[64] = {};
+        const int64_t eof_got = basalt::platform::pread(fd, tail, sizeof tail, data.size() - 17);
+        check(eof_got == 17 && std::memcmp(tail, data.data() + data.size() - 17, 17) == 0,
+              "positional read crossing EOF returns exact tail");
+        check(basalt::platform::pread(fd, tail, sizeof tail, data.size()) == 0, "positional read at EOF returns 0");
+        std::FILE* fp = open_file_utf8(a, "rb");
+        uint8_t fbuf[64] = {};
+        const bool fp_ok = fp != nullptr && basalt::platform::pread(file_fd(fp), fbuf, sizeof fbuf, 128) == 64 &&
+                           std::memcmp(fbuf, data.data() + 128, 64) == 0;
+        if (fp != nullptr) std::fclose(fp);
+        check(fp_ok, "positional read through FILE* descriptor matches");
+    }
     close_fd(fd);
 
     fd = open_write_utf8(b);
@@ -111,6 +147,21 @@ int main() {
     }
     remove_file(dir);
     remove_file(dir.substr(0, dir.rfind('/')));
+#if !defined(_WIN32)
+    {   // $TMPDIR when it names an absolute path, without trailing slashes; else /tmp
+        const char* had = std::getenv("TMPDIR");
+        const std::string saved = had != nullptr ? had : "";
+        set_env("TMPDIR", "/scratch/basalt//");
+        check(temp_dir() == "/scratch/basalt", "the scratch directory follows TMPDIR");
+        set_env("TMPDIR", "/");
+        check(temp_dir() == "/", "TMPDIR=/ stays /");
+        set_env("TMPDIR", "relative/dir");
+        check(temp_dir() == "/tmp", "a relative TMPDIR gives /tmp");
+        set_env("TMPDIR", "");
+        check(temp_dir() == "/tmp", "an empty TMPDIR gives /tmp");
+        set_env("TMPDIR", saved);
+    }
+#endif
     std::printf("file_write: %s\n", failures ? "FAILED" : "ok");
     return failures ? 1 : 0;
 }
